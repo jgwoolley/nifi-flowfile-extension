@@ -154,3 +154,10 @@ media/schemas.js
 media/schemas.js.map
 media/canvas.js
 media/canvas.js.map
+
+# Screenshot script output
+.tmp/
+samples/
+
+# Local commit helper
+commit.sh

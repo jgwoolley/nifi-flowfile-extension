@@ -1,10 +1,19 @@
 import { FlowFileAttribute, FlowFileRecord } from "./schemas";
 
-const MAGIC_HEADER = 'NiFiFF3';
+// FlowFile v3 stream format, as written by NiFi's FlowFilePackagerV3:
+//   "NiFiFF3" | attribute count | (key, value)* | 8-byte content length | content
+// Counts and string lengths use 2 bytes, or 0xFFFF followed by 4 bytes when the value is >= 0xFFFF.
+// Strings are UTF-8.
+const MAGIC_HEADER = new TextEncoder().encode('NiFiFF3');
 const TWO_BYTE_LIMIT = 0xffff;
+const MAX_FIELD_LENGTH = 0xffffffff;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8');
 
 export type ParseResult = {
   records: FlowFileRecord[];
+  /** Set when the stream could not be read to the end. `records` then holds only the records read before the error. */
   parseError?: string;
 };
 
@@ -14,7 +23,6 @@ export function createDefaultRecord(): FlowFileRecord {
     contentBytes: new Uint8Array()
   };
 }
-
 
 export function cloneRecords(records: FlowFileRecord[]): FlowFileRecord[] {
   return records.map((record) => ({
@@ -55,9 +63,7 @@ class ByteCursor {
 
 function assertMagicHeader(cursor: ByteCursor): void {
   for (let index = 0; index < MAGIC_HEADER.length; index += 1) {
-    const expected = MAGIC_HEADER.charCodeAt(index);
-    const actual = cursor.readUint8();
-    if (actual !== expected) {
+    if (cursor.readUint8() !== MAGIC_HEADER[index]) {
       throw new Error(`Invalid FlowFile v3 header at byte ${index}.`);
     }
   }
@@ -82,8 +88,7 @@ function readFieldLength(cursor: ByteCursor): number {
 
 function readString(cursor: ByteCursor): string {
   const length = readFieldLength(cursor);
-  const bytes = cursor.readBytes(length);
-  return String.fromCharCode(...bytes);
+  return utf8Decoder.decode(cursor.readBytes(length));
 }
 
 function readLongAsNumber(cursor: ByteCursor): number {
@@ -100,38 +105,48 @@ function readLongAsNumber(cursor: ByteCursor): number {
   return Number(value);
 }
 
-function writeFieldLength(output: number[], length: number): void {
-  if (length < TWO_BYTE_LIMIT) {
-    output.push((length >>> 8) & 0xff, length & 0xff);
-    return;
-  }
-
-  output.push(0xff, 0xff);
-  output.push((length >>> 24) & 0xff, (length >>> 16) & 0xff, (length >>> 8) & 0xff, length & 0xff);
+function fieldLengthSize(length: number): number {
+  return length < TWO_BYTE_LIMIT ? 2 : 6;
 }
 
-function writeAscii(output: number[], text: string): void {
-  for (let index = 0; index < text.length; index += 1) {
-    output.push(text.charCodeAt(index));
+/** Writes into a preallocated buffer, so large records don't go through intermediate JS arrays. */
+class ByteWriter {
+  private offset = 0;
+
+  constructor(readonly bytes: Uint8Array) { }
+
+  writeFieldLength(length: number): void {
+    if (length > MAX_FIELD_LENGTH) {
+      throw new Error(`Field length ${length} exceeds the FlowFile v3 limit of ${MAX_FIELD_LENGTH} bytes.`);
+    }
+
+    if (length < TWO_BYTE_LIMIT) {
+      this.bytes[this.offset++] = (length >>> 8) & 0xff;
+      this.bytes[this.offset++] = length & 0xff;
+      return;
+    }
+
+    this.bytes[this.offset++] = 0xff;
+    this.bytes[this.offset++] = 0xff;
+    this.bytes[this.offset++] = (length >>> 24) & 0xff;
+    this.bytes[this.offset++] = (length >>> 16) & 0xff;
+    this.bytes[this.offset++] = (length >>> 8) & 0xff;
+    this.bytes[this.offset++] = length & 0xff;
   }
-}
 
-function writeString(output: number[], value: string): void {
-  const bytes = Array.from(new TextEncoder().encode(value));
-  writeFieldLength(output, bytes.length);
-  output.push(...bytes);
-}
-
-function writeLong(output: number[], value: number): void {
-  let remaining = BigInt(value);
-  const bytes = new Array<number>(8).fill(0);
-
-  for (let index = 7; index >= 0; index -= 1) {
-    bytes[index] = Number(remaining & 0xffn);
-    remaining >>= 8n;
+  writeBytes(bytes: Uint8Array): void {
+    this.bytes.set(bytes, this.offset);
+    this.offset += bytes.length;
   }
 
-  output.push(...bytes);
+  writeLong(value: number): void {
+    let remaining = BigInt(value);
+    for (let index = 7; index >= 0; index -= 1) {
+      this.bytes[this.offset + index] = Number(remaining & 0xffn);
+      remaining >>= 8n;
+    }
+    this.offset += 8;
+  }
 }
 
 export function parseFlowFileStream(bytes: Uint8Array): ParseResult {
@@ -170,31 +185,41 @@ export function parseFlowFileStream(bytes: Uint8Array): ParseResult {
   } catch (error) {
     return {
       records: records.length > 0 ? records : [createDefaultRecord()],
-      parseError: error instanceof Error ? error.message : 'Unknown parse error'
+      parseError: `FlowFile ${records.length + 1}: ${error instanceof Error ? error.message : 'Unknown parse error'}`
     };
   }
 }
 
 export function serializeFlowFileStream(records: FlowFileRecord[]): Uint8Array {
-  const output: number[] = [];
+  // Encode every string once and size the output up front.
+  const encoded = records.map((record) => ({
+    attributes: record.attributes.map(([key, value]) => [utf8Encoder.encode(key), utf8Encoder.encode(value)] as const),
+    contentBytes: record.contentBytes
+  }));
 
-  for (const record of records) {
-    writeAscii(output, MAGIC_HEADER);
-
-    writeFieldLength(output, record.attributes.length);
+  let size = 0;
+  for (const record of encoded) {
+    size += MAGIC_HEADER.length + fieldLengthSize(record.attributes.length) + 8 + record.contentBytes.length;
     for (const [key, value] of record.attributes) {
-      writeString(output, key);
-      writeString(output, value);
-    }
-
-    const contentBytes = record.contentBytes;
-    writeLong(output, contentBytes.length);
-    for (const byte of contentBytes) {
-      output.push(byte);
+      size += fieldLengthSize(key.length) + key.length + fieldLengthSize(value.length) + value.length;
     }
   }
 
-  return Uint8Array.from(output);
+  const writer = new ByteWriter(new Uint8Array(size));
+  for (const record of encoded) {
+    writer.writeBytes(MAGIC_HEADER);
+    writer.writeFieldLength(record.attributes.length);
+    for (const [key, value] of record.attributes) {
+      writer.writeFieldLength(key.length);
+      writer.writeBytes(key);
+      writer.writeFieldLength(value.length);
+      writer.writeBytes(value);
+    }
+    writer.writeLong(record.contentBytes.length);
+    writer.writeBytes(record.contentBytes);
+  }
+
+  return writer.bytes;
 }
 
 export function validateRecords(records: FlowFileRecord[]): string[] {

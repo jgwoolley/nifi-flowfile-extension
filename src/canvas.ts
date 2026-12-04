@@ -6,6 +6,8 @@ interface VsCodeApi {
 
 declare function acquireVsCodeApi(): VsCodeApi;
 
+// Flow definitions are untyped JSON from NiFi; the renderer reads them defensively.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
 interface Box {

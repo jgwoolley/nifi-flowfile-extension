@@ -8,8 +8,9 @@
     "strict": true,
     "sourceMap": true,
     "esModuleInterop": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "types": ["node", "mocha"]
   },
   "include": ["src"],
-  "exclude": ["src/editor.ts"]
+  "exclude": ["src/editor.ts", "src/canvas.ts"]
 }

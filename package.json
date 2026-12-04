@@ -18,16 +18,17 @@
   ],
   "pricing": "Free",
   "icon": "media/icon.png",
-  "workspaces": [
-    "ui",
-    "workspaces"
-  ],
   "main": "./dist/extension.js",
   "files": [
-    "dist/**",
-    "media/**",
+    "dist/*.js",
+    "media/editor.js",
+    "media/canvas.js",
+    "media/*.css",
+    "media/*.svg",
+    "media/icon.png",
     "package.json",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "contributes": {
@@ -113,8 +114,11 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./ && tsc -p ./tsconfig.webview.json",
     "package": "vsce package --no-dependencies",
-    "lint": "eslint src --ext ts",
-    "test": "npm run compile"
+    "lint": "eslint src scripts",
+    "test:unit": "npm run compile && node --test \"dist/test/unit/**/*.test.js\"",
+    "test:integration": "npm run compile && node dist/test/runIntegration.js",
+    "test": "npm run test:unit && npm run test:integration",
+    "screenshots": "npm run compile && node scripts/screenshots.mjs"
   },
   "repository": {
     "type": "git",
@@ -123,13 +127,18 @@
   "author": "",
   "type": "commonjs",
   "devDependencies": {
-    "@types/node": "^26.1.1",
+    "@eslint/js": "^10.0.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.19.43",
     "@types/vscode": "^1.90.0",
-    "@typescript-eslint/eslint-plugin": "^8.64.0",
-    "@typescript-eslint/parser": "^8.64.0",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.9.2",
     "eslint": "^10.8.0",
+    "globals": "^17.15.0",
+    "mocha": "^11.8.0",
+    "playwright-core": "^1.64.1",
     "typescript": "^5.9.2",
+    "typescript-eslint": "^8.74.0",
     "undici-types": "^8.9.0"
   }
 }
